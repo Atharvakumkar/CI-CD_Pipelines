@@ -1,0 +1,30 @@
+pipeline {
+    agent any 
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Checkout Started!'
+                sh 'pwd'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo 'Building...'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                echo 'Testing...'
+            }
+        }
+
+        stage('Finish') {
+            steps {
+                echo 'Finished'
+            }
+        }
+    }
+}
