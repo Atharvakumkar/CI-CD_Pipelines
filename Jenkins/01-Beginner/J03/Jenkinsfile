@@ -1,0 +1,53 @@
+    pipeline {
+        agent any 
+            stages {
+                stage('Checkout') {
+                    steps {
+                        sh "node -v"
+                        sh "npm -v"
+                        sh "ls -la"
+                    }
+                }
+
+                stage('Install Dependencies') {
+                    steps {
+                        sh "npm ci"
+                    }
+                }
+
+                stage('Lint') {
+                    steps {
+                        sh "npm run lint"
+                    }
+                }
+
+                stage('Test') {
+                    steps {
+                        sh "npm run test"
+                    }
+                }
+
+                stage('Build') {
+                    steps {
+                        sh "npm run build"
+                        sh "ls -la dist/"
+                    }
+                }
+            }
+
+            post {
+                always {
+                    sh "rm -rf node_modules dist"
+                    echo "Cleaned up successfully!"
+                }
+
+                success {
+                    echo "Successful!"
+                }
+
+                failure {
+                    echo "Failed!"
+                }
+            }
+
+    }
