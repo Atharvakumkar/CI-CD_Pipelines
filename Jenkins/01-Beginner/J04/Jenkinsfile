@@ -1,0 +1,53 @@
+pipeline {
+    agent any
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Version Checks...'
+                sh 'java -version'
+                sh 'javac -version'
+                sh 'mvn -version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Compile') {
+            steps {
+                sh 'mvn -B clean compile'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'mvn -B test'
+            }
+        }
+
+        stage('Package') {
+            steps {
+                sh 'mvn -B package -DskipTests'
+                sh 'ls -la target/*.jar'
+            }
+        }
+    }
+
+    post {
+        always {
+            junit allowEmptyResults: true, testResults: 'target/surefire-reports/*.xml'
+        }
+
+        success {
+            archiveArtifacts artifacts: 'target/*.jar', fingerprint: true
+        }
+
+        failure {
+            echo 'Failed!'
+        }
+
+        cleanup {
+            sh 'rm -rf target'
+            echo 'Cleaned Up!'
+        }
+    }
+}
