@@ -1,0 +1,55 @@
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_TAG = "j05-docker-ci:${BUILD_NUMBER}"
+        CONTAINER_NAME = "j05-test-${BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'docker --version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                sh 'docker build -t "$IMAGE_TAG" .'
+                sh 'docker images "$IMAGE_TAG"'
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh 'docker run -d --name "$CONTAINER_NAME" "$IMAGE_TAG"'
+                sh '''
+                    sleep 2
+                    docker exec "$CONTAINER_NAME" whoami
+                    CONTAINER_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_NAME")
+                    echo "Probing http://${CONTAINER_IP}:8000/health"
+                    curl -sf "http://${CONTAINER_IP}:8000/health"
+                    echo ""
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Smoke Test passed for ${IMAGE_TAG}"
+        }
+
+        failure {
+            sh 'docker logs "$CONTAINER_NAME" || true'
+            echo 'Failed!'
+        }
+
+        cleanup {
+            sh 'docker rm -f "$CONTAINER_NAME" || true'
+            sh 'docker rmi "$IMAGE_TAG" || true'
+            echo 'Cleaned Up successfully!'
+        }
+    }
+}
