@@ -1,0 +1,83 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_CREDS = credentials('dockerhub-creds')
+        IMAGE_REPO = 'j06-docker-registry-ci'
+        CONTAINER_NAME = "j06-test-${BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'docker --version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                sh '''
+                    docker build \
+                        --build-arg APP_VERSION="$BUILD_NUMBER" \
+                        -t "$DOCKER_CREDS_USR/$IMAGE_REPO:$BUILD_NUMBER" \
+                        -t "$DOCKER_CREDS_USR/$IMAGE_REPO:latest" \
+                        .
+
+                    docker images "$DOCKER_CREDS_USR/$IMAGE_REPO"
+                '''
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh 'docker run -d --name "$CONTAINER_NAME" "$DOCKER_CREDS_USR/$IMAGE_REPO:$BUILD_NUMBER"'
+                sh '''
+                    sleep 2
+                    docker exec "$CONTAINER_NAME" whoami
+                    CONTAINER_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_NAME")
+                    echo "Probing http://${CONTAINER_IP}:8000/health"
+                    curl -sf "http://${CONTAINER_IP}:8000/health"
+                    echo ""
+                '''
+            }
+        }
+
+        stage('Push to Registry') {
+            steps {
+                sh '''
+                    echo "$DOCKER_CREDS_PSW" | docker login \
+                        -u "$DOCKER_CREDS_USR" \
+                        --password-stdin
+
+                    docker push "$DOCKER_CREDS_USR/$IMAGE_REPO:$BUILD_NUMBER"
+                    docker push "$DOCKER_CREDS_USR/$IMAGE_REPO:latest"
+
+                    docker logout
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Successfully pushed Docker images:"
+            echo "${DOCKER_CREDS_USR}/${IMAGE_REPO}:${BUILD_NUMBER}"
+            echo "${DOCKER_CREDS_USR}/${IMAGE_REPO}:latest"
+        }
+
+        failure {
+            sh 'docker logs "$CONTAINER_NAME" || true'
+            echo 'Pipeline failed! Check the logs for details.'
+        }
+
+        cleanup {
+            sh '''
+                docker logout || true
+                docker rm -f "$CONTAINER_NAME" || true
+                docker rmi "$DOCKER_CREDS_USR/$IMAGE_REPO:$BUILD_NUMBER" || true
+                docker rmi "$DOCKER_CREDS_USR/$IMAGE_REPO:latest" || true
+            '''
+        }
+    }
+}
