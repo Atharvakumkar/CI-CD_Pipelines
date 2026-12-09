@@ -1,0 +1,87 @@
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_TAG = "j07-multistage-ci:${BUILD_NUMBER}"
+        CONTAINER_NAME = "j07-test-${BUILD_NUMBER}"
+        MAX_IMAGE_SIZE_MB = '180'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'docker --version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Build Multistage Image') {
+            steps {
+                sh '''
+                    docker build \
+                        --target runtime \
+                        --build-arg APP_VERSION="$BUILD_NUMBER" \
+                        -t "$IMAGE_TAG" .
+
+                    docker images "$IMAGE_TAG"
+                '''
+            }
+        }
+
+        stage('Image size & Hardening Gate') {
+            steps {
+                sh '''
+                    SIZE_BYTES=$(docker image inspect -f '{{.Size}}' "$IMAGE_TAG")
+                    SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
+
+                    echo "Image Size: ${SIZE_MB} MB"
+                    echo "Maximum Allowed Size: ${MAX_IMAGE_SIZE_MB} MB"
+
+                    if [ "$SIZE_MB" -gt "$MAX_IMAGE_SIZE_MB" ]; then
+                        echo "ERROR: Image size exceeds the allowed limit!"
+                        exit 1
+                    fi
+
+                    echo "SUCCESS: Image size is within the limit."
+
+                    docker run --rm "$IMAGE_TAG" sh -c '! command -v gcc'
+
+                    echo "SUCCESS: GCC is not installed in the runtime image."
+                '''
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh 'docker run -d --name "$CONTAINER_NAME" "$IMAGE_TAG"'
+                sh '''
+                    sleep 2
+                    docker exec "$CONTAINER_NAME" whoami
+                    CONTAINER_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_NAME")
+                    echo "Probing http://${CONTAINER_IP}:8000/health"
+                    curl -sf "http://${CONTAINER_IP}:8000/health"
+                    echo ""
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Multi-stage build, size gate, and smoke test passed for ${IMAGE_TAG}"
+        }
+
+        failure {
+            sh 'docker logs "$CONTAINER_NAME" || true'
+            echo 'Pipeline failed! Check the logs for details.'
+        }
+
+        cleanup {
+            sh '''
+                docker rm -f "$CONTAINER_NAME" || true
+                docker rmi "$IMAGE_TAG" || true
+                docker image prune -f || true
+            '''
+        }
+    }
+}
