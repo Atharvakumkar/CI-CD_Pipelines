@@ -1,0 +1,126 @@
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_TAG = "j09-syft-sbom-ci:${BUILD_NUMBER}"
+        CONTAINER_NAME = "j09-test-${BUILD_NUMBER}"
+        SYFT_IMAGE = 'anchore/syft:v1.58.0'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'docker --version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Build Multistage Image') {
+            steps {
+                sh '''
+                    docker build \
+                        --target runtime \
+                        --build-arg APP_VERSION="$BUILD_NUMBER" \
+                        -t "$IMAGE_TAG" .
+
+                    docker images "$IMAGE_TAG"
+                '''
+            }
+        }
+
+        stage('Generate SBOM') {
+            steps {
+                sh '''
+                    echo "Generating CycloneDX SBOM..."
+                    docker run --rm \
+                        -v /var/run/docker.sock:/var/run/docker.sock \
+                        "$SYFT_IMAGE" "docker:$IMAGE_TAG" \
+                        -q -o cyclonedx-json > sbom-cyclonedx.json
+
+                    echo "Generating SPDX SBOM..."
+                    docker run --rm \
+                        -v /var/run/docker.sock:/var/run/docker.sock \
+                        "$SYFT_IMAGE" "docker:$IMAGE_TAG" \
+                        -q -o spdx-json > sbom-spdx.json
+
+                    echo "Verifying generated SBOM files..."
+                    ls -lh sbom-cyclonedx.json sbom-spdx.json
+                    test -s sbom-cyclonedx.json
+                    test -s sbom-spdx.json
+                    echo "Both SBOM files generated successfully."
+                '''
+            }
+        }
+
+        stage('SBOM Policy Gate') {
+            steps {
+                sh '''
+                    echo "Loading SBOM deny list..."
+                    DENY_LIST="$(cat sbom-deny-list.txt)"
+
+                    if [ -z "$DENY_LIST" ]; then
+                        echo "ERROR: SBOM deny list is empty."
+                        exit 1
+                    fi
+
+                    echo "Running SBOM policy validation..."
+                    docker run --rm -i \
+                        -e "DENY_LIST=$DENY_LIST" \
+                        python:3.12-slim \
+                        python3 -c '
+import json, os, sys
+deny_list = {x.split("#", 1)[0].strip().lower() for x in os.environ.get("DENY_LIST", "").splitlines() if x.split("#", 1)[0].strip()}
+sbom = json.load(sys.stdin)
+components = sbom.get("components", [])
+if not components:
+    print("ERROR: SBOM contains 0 components!")
+    sys.exit(1)
+blocked = sorted({c.get("name", "").lower() for c in components} & deny_list)
+print(f"Cataloged {len(components)} components; checking {len(deny_list)} denied packages.")
+if blocked:
+    print("SBOM POLICY GATE: FAILED ->", ", ".join(blocked))
+    sys.exit(1)
+print("SBOM POLICY GATE: PASSED")
+' < sbom-cyclonedx.json
+                '''
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh 'docker run -d --name "$CONTAINER_NAME" "$IMAGE_TAG"'
+                sh '''
+                    sleep 2
+                    docker exec "$CONTAINER_NAME" whoami
+                    CONTAINER_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_NAME")
+                    echo "Probing http://${CONTAINER_IP}:8000/health"
+                    curl -sf "http://${CONTAINER_IP}:8000/health"
+                    echo ""
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'sbom-cyclonedx.json, sbom-spdx.json', allowEmptyArchive: true
+        }
+
+        success {
+            echo "Build, Syft SBOM generation, policy gate, and smoke test passed for ${IMAGE_TAG}"
+        }
+
+        failure {
+            sh 'docker logs "$CONTAINER_NAME" || true'
+            echo 'Pipeline failed! Check the logs for details.'
+        }
+
+        cleanup {
+            sh '''
+                docker rm -f "$CONTAINER_NAME" || true
+                docker rmi "$IMAGE_TAG" || true
+                docker image prune -f || true
+            '''
+        }
+    }
+}
