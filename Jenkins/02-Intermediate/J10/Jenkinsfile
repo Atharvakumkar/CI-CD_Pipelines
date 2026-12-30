@@ -1,0 +1,152 @@
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_TAG = "127.0.0.1:5000/j10-cosign-ci:${BUILD_NUMBER}"
+        REGISTRY_NAME = "j10-registry-${BUILD_NUMBER}"
+        CONTAINER_NAME = "j10-test-${BUILD_NUMBER}"
+        COSIGN_IMAGE = 'ghcr.io/sigstore/cosign/cosign:v3.1.7'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'docker --version'
+                sh 'ls -la'
+            }
+        }
+
+        stage('Build & Push to Local Registry') {
+            steps {
+                sh '''
+                    set -e
+
+                    docker run -d \
+                        --name "$REGISTRY_NAME" \
+                        -p 127.0.0.1:5000:5000 \
+                        registry:2
+
+                    sleep 2
+
+                    docker build \
+                        --target runtime \
+                        --build-arg APP_VERSION="$BUILD_NUMBER" \
+                        -t "$IMAGE_TAG" .
+
+                    docker push "$IMAGE_TAG"
+
+                    docker inspect \
+                        --format='{{index .RepoDigests 0}}' \
+                        "$IMAGE_TAG" > image-digest.txt
+
+                    test -s image-digest.txt
+                    echo "Image Digest:"
+                    cat image-digest.txt
+                '''
+            }
+        }
+
+        stage('Sign Image Digest') {
+            steps {
+                withCredentials([
+                    file(credentialsId: 'j10-cosign-key', variable: 'COSIGN_KEY_FILE'),
+                    string(credentialsId: 'j10-cosign-password', variable: 'COSIGN_PASSWORD')
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        IMAGE_DIGEST=$(cat image-digest.txt)
+                        test -n "$IMAGE_DIGEST"
+
+                        export COSIGN_PRIVATE_KEY="$(cat "$COSIGN_KEY_FILE")"
+
+                        docker run --rm \
+                            --network container:"$REGISTRY_NAME" \
+                            -e HOME=/tmp \
+                            -e COSIGN_PRIVATE_KEY \
+                            -e COSIGN_PASSWORD \
+                            "$COSIGN_IMAGE" \
+                            sign --yes \
+                                --use-signing-config=false \
+                                --new-bundle-format=false \
+                                --tlog-upload=false \
+                                --key env://COSIGN_PRIVATE_KEY \
+                                "$IMAGE_DIGEST"
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Signature Gate') {
+            steps {
+                sh '''
+                    set -e
+
+                    IMAGE_DIGEST=$(cat image-digest.txt)
+                    test -n "$IMAGE_DIGEST"
+
+                    export COSIGN_PUBLIC_KEY="$(cat cosign.pub)"
+
+                    docker run --rm \
+                        --network container:"$REGISTRY_NAME" \
+                        -e HOME=/tmp \
+                        -e COSIGN_PUBLIC_KEY \
+                        "$COSIGN_IMAGE" \
+                        verify \
+                            --new-bundle-format=false \
+                            --rekor-threshold=0 \
+                            --key env://COSIGN_PUBLIC_KEY \
+                            "$IMAGE_DIGEST" \
+                        > cosign-verify.json
+
+                    ls -lh cosign-verify.json
+                    test -s cosign-verify.json
+                    echo "Cosign signature verification successful."
+                '''
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh '''
+                    set -e
+                    IMAGE_DIGEST=$(cat image-digest.txt)
+                    test -n "$IMAGE_DIGEST"
+
+                    docker run -d --name "$CONTAINER_NAME" "$IMAGE_DIGEST"
+                    sleep 2
+                    docker exec "$CONTAINER_NAME" whoami
+                    CONTAINER_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_NAME")
+                    echo "Probing http://${CONTAINER_IP}:8000/health"
+                    curl -sf "http://${CONTAINER_IP}:8000/health"
+                    echo ""
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'cosign-verify.json', allowEmptyArchive: true
+        }
+
+        success {
+            echo "Build, Cosign signing, verification gate, and smoke test passed for ${IMAGE_TAG}"
+        }
+
+        failure {
+            sh 'docker logs "$CONTAINER_NAME" || true'
+            echo 'Pipeline failed! Check the logs for details.'
+        }
+
+        cleanup {
+            sh '''
+                docker rm -f "$CONTAINER_NAME" "$REGISTRY_NAME" || true
+                docker rmi "$IMAGE_TAG" || true
+                docker image prune -f || true
+                rm -f image-digest.txt
+            '''
+        }
+    }
+}
